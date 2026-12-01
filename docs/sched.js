@@ -18,6 +18,9 @@ const SCREEN_RECOMMEND = { '': '미정', doing: '진행', hold: '보류', exclud
 // 기존 1~5 단축키는 유지한다.
 const STATUS_KEYS = ['todo', 'doing', 'review', 'hold', 'done', 'screening', 'excluded'];
 const PRI = { high: '높음', normal: '보통', low: '낮음' };
+const WORK_PROJECTS = Object.freeze({ rathena: 'rAthena 서버', lounge: '라운지', portal: '홈페이지 API', bot: '디스코드 봇', compile: '컴파일', warcraft: 'Warcraft', qc: 'QC', video: '40K 영상', profile: '프로필' });
+const WORK_STATES = { queued: '배정 대기', running: '작업 중', review: '검토 대기', blocked: '확인 필요', done: '완료' };
+const projectDrafts = new Map();
 const DAYS = ['일', '월', '화', '수', '목', '금', '토'];
 const S = { env: null, key: null, sha: null, remote: [], all: [], tasks: [], trash: [], queue: [], saving: false, token: null,
   view: 'all', status: 'todo', area: null, day: null, q: '', group: 'area', open: null, focus: null, collapsed: {}, sel: new Set(), anchor: null };
@@ -177,15 +180,23 @@ async function flush() {
   let tries = 0;
   while (S.queue.length && tries < 4) {
     const ops = S.queue.slice();
-    const next = clone(S.remote); for (const op of ops) op.fn(next);
+    const baseSha = S.sha, next = clone(S.remote);
+    const accepted = ops.filter(op => op.fn(next) !== false);
+    if (accepted.length !== ops.length) {
+      const kept = new Set(accepted);
+      S.queue = S.queue.filter(op => !ops.includes(op) || kept.has(op));
+      S.all = clone(S.remote); for (const op of S.queue) op.fn(S.all); derive();
+      toast('다른 변경이 먼저 저장됐습니다. 최신 카드를 확인해 주세요.');
+      if (!accepted.length) { setSync('최신 상태'); continue; }
+    }
     try {
       const env = await sealEnv({ v: 1, tasks: next });
       const r = await fetch(API, { method: 'PUT', headers: { Authorization: `Bearer ${S.token}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: '작업실: ' + (ops.length === 1 ? ops[0].msg : ops[0].msg + ` 외 ${ops.length - 1}건`), content: btoa(JSON.stringify(env)), sha: S.sha || undefined, branch: BRANCH }) });
+        body: JSON.stringify({ message: '작업실: ' + (accepted.length === 1 ? accepted[0].msg : accepted[0].msg + ` 외 ${accepted.length - 1}건`), content: btoa(JSON.stringify(env)), sha: baseSha || undefined, branch: BRANCH }) });
       if (r.status === 409 || r.status === 422) { tries++; await pull(); continue; }  // 다른 기기가 먼저 저장 — 최신본에 다시 적용
       if (!r.ok) throw new Error(r.status === 401 ? '토큰이 만료됐거나 틀렸습니다' : r.status === 403 || r.status === 404 ? '토큰에 이 저장소의 Contents 쓰기 권한이 없습니다' : 'GitHub ' + r.status);
       const j = await r.json();
-      S.sha = j.content.sha; S.remote = next; S.queue.splice(0, ops.length);
+      S.sha = j.content.sha; S.remote = next; S.queue.splice(0, accepted.length);
       S.all = clone(S.remote); for (const op of S.queue) op.fn(S.all); derive();
       setSync('저장됨 ' + when(new Date().toISOString()));
     } catch (e) {
@@ -237,6 +248,26 @@ function applyPatch(t, patch, now) {
 function patchTask(id, patch, msg) {
   const now = new Date().toISOString();
   mutate(list => { const t = find(list, id); if (t) applyPatch(t, patch, now); }, msg || '수정');
+}
+function canDispatch(t) {
+  return t && !t.deleted && !['hold', 'excluded'].includes(t.status) &&
+    (!t.dispatch || ['review', 'done', 'blocked'].includes(t.dispatch.state));
+}
+function dispatchTask(id, project, detail) {
+  if (!S.token) { showTokenBox(); return; }
+  const card = find(S.tasks, id), instruction = detail.trim();
+  if (!Object.hasOwn(WORK_PROJECTS, project)) return toast('프로젝트를 선택해 주세요.');
+  if (!instruction) return toast('카드 내용에 작업 지시를 적어 주세요.');
+  if (!canDispatch(card) || card.detail?.trim() !== instruction) return toast('최신 카드 내용을 확인해 주세요.');
+  const expectedId = card.dispatch?.requestId, expectedStatus = card.status;
+  const now = new Date().toISOString(), requestId = crypto.randomUUID();
+  mutate(list => {
+    const t = find(list, id);
+    if (!canDispatch(t) || t.dispatch?.requestId !== expectedId || t.status !== expectedStatus || t.detail?.trim() !== instruction) return false;
+    applyPatch(t, { status: 'doing' }, now);
+    t.dispatch = { project, instruction, requestId, requestedAt: now, state: 'queued' };
+    t.log.push({ at: now, by: 'me', kind: 'change', field: 'dispatch', text: WORK_PROJECTS[project] + ' 작업 지시' });
+  }, '프로젝트 작업 지시');
 }
 function bulkStatus(k) {
   const ids = [...S.sel].filter(id => { const t = find(S.tasks, id); return t && t.status !== k; });
@@ -516,7 +547,7 @@ function renderRows() {
 
 // ---------- 상세 창
 function openTask(id) { S.open = id; S.focus = id; renderRows(); renderEdit(true); }
-function closeTask() { S.open = null; editEl?.remove(); editEl = null; renderRows(); }
+function closeTask() { projectDrafts.delete(S.open); S.open = null; editEl?.remove(); editEl = null; renderRows(); }
 let editEl = null, editingField = false;
 function taskText(t) {
   const memos = (t.log || []).filter(l => l.kind !== 'change' && (l.text || '').trim());
@@ -578,7 +609,7 @@ function renderEdit(fresh) {
   const t = S.open && find(S.tasks, S.open);
   if (!t) { if (S.open) { S.open = null; editEl?.remove(); editEl = null; toast('다른 곳에서 삭제된 작업입니다.'); } return; }
   const a = document.activeElement;
-  if (!fresh && editEl && (editingField || (editEl.contains(a) && a.matches('input, textarea, select')))) { refreshLog(t); refreshStatus(t); return; }
+  if (!fresh && editEl && (editingField || (editEl.contains(a) && a.matches('input, textarea, select')))) { refreshLog(t); refreshStatus(t); refreshDispatch(t); return; }
   const keepL = editEl?.querySelector('.e-left')?.scrollTop || 0;
   const bind = (field, el, tf = v => v, label) => {
     let timer;
@@ -632,6 +663,12 @@ function renderEdit(fresh) {
           h('label', { for: 'f-pubtitle' }, '공개 제목'), (() => { const el = inp('f-pubtitle', 'text', t.pubTitle, 'pubTitle', '공개 제목', v => v.trim()); el.placeholder = '비우면 제목 그대로'; return el; })(),
           ),
         h('div', null, h('div', { class: 'blk-label' }, '내용'), detail),
+        h('div', { class: 'dispatch-panel' },
+          h('label', { class: 'blk-label', for: 'work-project' }, '작업 프로젝트'),
+          h('div', { class: 'dispatch-row' },
+            h('select', { id: 'work-project', onchange: e => projectDrafts.set(t.id, e.target.value) }, h('option', { value: '' }, '프로젝트 선택'), Object.entries(WORK_PROJECTS).map(([key, label]) => h('option', { value: key }, label))),
+            h('button', { class: 'btn', id: 'work-send', type: 'button', onclick: () => dispatchTask(t.id, $('#work-project').value, detail.value) }, '작업 지시')),
+          h('div', { id: 'work-result', role: 'status' })),
         h('div', { class: 'memo' }, h('div', { class: 'blk-label' }, '메모 남기기'), memo, h('div', { class: 'r' }, h('span', null, 'Ctrl+Enter'), h('button', { class: 'btn', type: 'button', onclick: addMemo }, '기록 남기기')))),
       h('div', { class: 'e-right' },
         h('div', { class: 'blk-label' }, '진행 단계'), h('div', { class: 'stages', id: 'stages', 'aria-label': '단계별 날짜' }),
@@ -641,9 +678,20 @@ function renderEdit(fresh) {
   editEl = h('div', { class: 'm-scrim e-scrim', onmousedown: e => { if (e.target === editEl) closeTask(); } }, card);
   document.body.append(editEl);
   fit(); const fitDetail = () => { const box = editEl.querySelector('.e-left'), y = box.scrollTop; detail.style.height = 'auto'; detail.style.height = Math.min(Math.max(160, detail.scrollHeight + 2), Math.round(window.innerHeight * 0.45)) + 'px'; box.scrollTop = y; }; fitDetail(); detail.addEventListener('input', fitDetail);
-  refreshLog(t); refreshStatus(t);
+  refreshLog(t); refreshStatus(t); refreshDispatch(t);
   editEl.querySelector('.e-left').scrollTop = fresh ? 0 : keepL;
   if (fresh && !t.title) title.focus();
+}
+function refreshDispatch(t) {
+  const select = $('#work-project'), button = $('#work-send'), info = $('#work-result');
+  if (!select || !button || !info) return;
+  const d = t.dispatch, enabled = canDispatch(t);
+  select.disabled = button.disabled = !enabled;
+  select.value = (enabled && projectDrafts.get(t.id)) || d?.project || '';
+  button.textContent = d && enabled ? '다시 지시' : '작업 지시';
+  const message = d ? [WORK_PROJECTS[d.project], WORK_STATES[d.state], typeof d.result === 'string' ? d.result : ''].filter(Boolean).join(' · ') : '';
+  info.textContent = message;
+  info.hidden = !message;
 }
 function refreshStages(t) {
   const box = $('#stages'); if (!box) return;

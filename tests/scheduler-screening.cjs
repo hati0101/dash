@@ -45,7 +45,8 @@ const server = http.createServer((req,res) => {
         conflict = false; tasks.find(t=>t.id==='A').detail = '다른 기기 수정 보존'; env=seal(tasks); revision++;
         return route.fulfill({status:409,body:'{}'});
       }
-      const payload=request.postDataJSON(); assert.equal(payload.sha,String(revision));
+      const payload=request.postDataJSON();
+      if (payload.sha!==String(revision)) return route.fulfill({status:409,body:'{}'});
       env=JSON.parse(Buffer.from(payload.content,'base64')); tasks=unseal(env); revision++; writes++;
       return route.fulfill({json:{content:{sha:String(revision)}}});
     }
@@ -117,6 +118,33 @@ const server = http.createServer((req,res) => {
     await page.evaluate(()=>{S.sel=new Set(['A','B']);renderBulk();});
     await page.locator('#bulk').getByRole('button',{name:'선별',exact:true}).click(); await saved();
     assert.equal(tasks.filter(t=>t.status==='screening'&&!t.deleted).length,2);
+    await page.evaluate(()=>openTask('A'));
+    await page.getByLabel('작업 프로젝트').selectOption('portal');
+    await page.getByRole('button',{name:'작업 지시',exact:true}).click(); await saved();
+    const requested=tasks.find(t=>t.id==='A');
+    assert.equal(requested.status,'doing'); assert.equal(requested.dispatch.project,'portal');
+    assert.equal(requested.dispatch.instruction,requested.detail.trim()); assert.equal(requested.dispatch.state,'queued');
+    assert(await page.locator('#work-send').isDisabled());
+    const first=requested.dispatch.requestId;
+    requested.dispatch.state='review'; requested.dispatch.result='검증 통과'; env=seal(tasks); revision++;
+    await page.evaluate(async()=>{await pull(); render();});
+    assert((await page.locator('#work-result').innerText()).includes('검증 통과'));
+    const beforeConflict=writes;
+    requested.status='hold'; env=seal(tasks); revision++; // A second browser holds it before the retry lands.
+    await page.getByRole('button',{name:'다시 지시',exact:true}).click(); await saved();
+    assert.equal(writes,beforeConflict); assert.equal(requested.dispatch.requestId,first);
+    assert.equal(tasks.find(t=>t.id==='A').status,'hold'); assert(await page.locator('#work-send').isDisabled());
+    requested.status='review'; env=seal(tasks); revision++; await page.evaluate(async()=>{await pull();render();});
+    await page.getByRole('button',{name:'다시 지시',exact:true}).click(); await saved();
+    assert.notEqual(tasks.find(t=>t.id==='A').dispatch.requestId,first);
+    await page.evaluate(()=>openTask('B'));
+    await page.getByLabel('작업 프로젝트').selectOption('qc');
+    const winner=tasks.find(t=>t.id==='B'); winner.status='doing';
+    winner.dispatch={...tasks.find(t=>t.id==='A').dispatch,project:'qc',requestId:'other-tab'}; env=seal(tasks); revision++;
+    await page.getByRole('button',{name:'작업 지시',exact:true}).click(); await saved();
+    assert.equal(tasks.find(t=>t.id==='B').dispatch.requestId,'other-tab');
+    assert(await page.locator('#work-send').isDisabled());
+    console.log('PASS: project dispatch, encrypted request, result display, explicit retry, concurrent hold and concurrent dispatch.');
     assert.equal(errors.length,0,errors.join('\n')); assert(writes>=5);
     console.log('PASS: screening transition, conflict retry, copy all despite search, recommendation does not start work, decisions, encrypted reload, retained excluded items, 375px/landscape light/dark layout, empty state.');
   } finally {await browser.close();server.close();}
